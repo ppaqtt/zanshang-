@@ -9,7 +9,7 @@ import { pool } from './db.js';
 import {
   DEFAULT_CONFIG, DEFAULT_NOTIFY, DEFAULT_SUMMARY, DEFAULT_EMAIL, DEFAULT_QUICK_PAID,
   NOTIFY_TYPES, ROLES, SKIN_KEYS, DEFAULT_BACKUP,
-  DEFAULT_NOTIFY_TEMPLATE, DEFAULT_QUIET
+  DEFAULT_NOTIFY_TEMPLATE, DEFAULT_QUIET, DEFAULT_ALERTS
 } from './defaults.js';
 import {
   setSessionCookie, clearSessionCookie, currentUser, rateLimit
@@ -353,6 +353,22 @@ function normalizeQuiet(input) {
   };
 }
 
+function normalizeAlerts(input) {
+  const d = DEFAULT_ALERTS;
+  const src = input && typeof input === 'object' ? input : {};
+  const int = (v, fallback, min, max) => {
+    const n = Number(v);
+    return Number.isFinite(n) ? Math.max(min, Math.min(max, Math.round(n))) : fallback;
+  };
+  return {
+    enabled: !!src.enabled,
+    pendingThreshold: int(src.pendingThreshold, d.pendingThreshold, 2, 1000),
+    largeAmount: int(src.largeAmount, d.largeAmount, 1, 100000),
+    expireRate: int(src.expireRate, d.expireRate, 10, 100),
+    cooldownMinutes: int(src.cooldownMinutes, d.cooldownMinutes, 5, 1440)
+  };
+}
+
 function hmMinutes(s) {
   const parts = String(s).split(':').map(Number);
   return parts[0] * 60 + parts[1];
@@ -475,11 +491,13 @@ async function sendNotify(cfg, text, subject, attachments) {
 async function pushNotify(text) {
   try {
     const cfg = await loadNotifyConfig();
-    if (!hasNotifyChannel(cfg)) return;
+    if (!hasNotifyChannel(cfg)) return { ok: false, error: '未配置通知' };
     const result = await sendNotify(cfg, '【赞赏系统】' + text, '赞赏系统告警');
     if (!result.ok) console.error('[notify] 推送失败：', result.error || result.status);
+    return result;
   } catch (e) {
     console.error('[notify]', e.message);
+    return { ok: false, error: e.message };
   }
 }
 
@@ -615,6 +633,7 @@ async function loadNotifyConfig() {
   base.quickPaid = normalizeQuickPaid(base.quickPaid);
   base.templates = normalizeTemplates(base.templates);
   base.quiet = normalizeQuiet(base.quiet);
+  base.alerts = normalizeAlerts(base.alerts);
   base.muteUntil = Number(base.muteUntil) > 0 ? Number(base.muteUntil) : 0;
   return base;
 }
@@ -685,6 +704,78 @@ async function summaryTick() {
     }
   } catch (e) {
     console.error('[summary:tick]', e.message);
+  }
+}
+
+/* ---------- 异常告警（不受新订单免打扰 / 静音影响） ---------- */
+
+async function maybeAlertLargeOrder({ orderNo, project, amount, nickname }) {
+  try {
+    const cfg = await loadNotifyConfig();
+    const a = cfg.alerts;
+    if (!a.enabled || amount < a.largeAmount || !hasNotifyChannel(cfg)) return;
+    await pushNotify('【异常大额】单笔赞赏 ¥' + Number(amount).toFixed(2) +
+      '\n项目：' + project + '\n昵称：' + (nickname || '匿名') + '\n订单号：' + orderNo);
+  } catch (e) {
+    console.error('[alerts:large]', e.message);
+  }
+}
+
+let alertTimer = null;
+let alertRunning = false;
+
+function scheduleAlerts() {
+  if (alertTimer) { clearInterval(alertTimer); alertTimer = null; }
+  alertTimer = setInterval(alertTick, 60 * 1000);
+  alertTimer.unref?.();
+  alertTick().catch(e => console.error('[alerts:tick]', e.message));
+}
+
+async function alertTick() {
+  if (alertRunning) return;
+  alertRunning = true;
+  try {
+    const cfg = await loadNotifyConfig();
+    const a = cfg.alerts;
+    if (!a.enabled || !hasNotifyChannel(cfg)) return;
+    const state = (await readSetting('alert_state', {})) || {};
+    const now = Date.now();
+    const cooldown = a.cooldownMinutes * 60 * 1000;
+    let changed = false;
+
+    if (now - (Number(state.pending) || 0) >= cooldown) {
+      const [[row]] = await pool.query(
+        "SELECT COUNT(*) AS cnt FROM orders WHERE status = 'pending' " +
+        'AND created_at >= DATE_SUB(NOW(), INTERVAL 10 MINUTE)'
+      );
+      const count = Number(row.cnt) || 0;
+      if (count >= a.pendingThreshold) {
+        const result = await pushNotify('【待支付激增】最近 10 分钟有 ' + count +
+          ' 笔订单仍待核对，已达到告警阈值 ' + a.pendingThreshold + ' 笔，请留意异常刷单或支付问题。');
+        if (result.ok) { state.pending = now; changed = true; }
+      }
+    }
+
+    if (now - (Number(state.expire) || 0) >= cooldown) {
+      const [[row]] = await pool.query(
+        'SELECT COUNT(*) AS total, COALESCE(SUM(status = \'expired\'), 0) AS expired ' +
+        'FROM orders WHERE created_at >= DATE_SUB(NOW(), INTERVAL 24 HOUR)'
+      );
+      const total = Number(row.total) || 0;
+      const expired = Number(row.expired) || 0;
+      const rate = total ? Math.round(expired / total * 1000) / 10 : 0;
+      if (total >= 20 && rate >= a.expireRate) {
+        const result = await pushNotify('【过期比例异常】最近 24 小时共 ' + total +
+          ' 笔订单，其中 ' + expired + ' 笔已过期，过期率 ' + rate + '%（阈值 ' + a.expireRate + '%），请检查支付流程。');
+        if (result.ok) { state.expire = now; changed = true; }
+      }
+    }
+
+    if (changed) await writeSetting('alert_state', state);
+  } catch (e) {
+    console.error('[alerts:tick]', e.message);
+  } finally {
+    alertRunning = false;
   }
 }
 
@@ -1170,15 +1261,16 @@ app.get('/api/wall', async (req, res) => {
     const cfg = await readConfig();
     if (!cfg.wall || !cfg.wall.enabled) return res.json({ enabled: false, items: [] });
     const [rows] = await pool.query(
-      `SELECT project, note, nickname, created_at FROM orders
+      `SELECT project, note, nickname, reply, pinned, created_at FROM orders
        WHERE status = 'paid' AND note IS NOT NULL AND note <> ''
-       ORDER BY created_at DESC LIMIT 30`
+       ORDER BY pinned DESC, created_at DESC LIMIT 30`
     );
     res.json({
       enabled: true,
       title: cfg.wall.title,
       items: rows.map(r => ({
-        project: r.project, note: r.note, nickname: r.nickname || '匿名', time: r.created_at
+        project: r.project, note: r.note, nickname: r.nickname || '匿名',
+        reply: r.reply || '', pinned: !!r.pinned, time: r.created_at
       }))
     });
   } catch (e) {
@@ -1278,6 +1370,8 @@ app.put('/api/notify', requireUser, requireRole('admin'), async (req, res) => {
       ? (existing && existing.templates) : req.body.templates);
     cfg.quiet = normalizeQuiet(req.body?.quiet === undefined
       ? (existing && existing.quiet) : req.body.quiet);
+    cfg.alerts = normalizeAlerts(req.body?.alerts === undefined
+      ? (existing && existing.alerts) : req.body.alerts);
     cfg.muteUntil = Number(existing && existing.muteUntil) || 0;
     if (cfg.email.enabled && (!cfg.email.host || !cfg.email.to)) {
       return res.status(400).json({ error: '启用邮件通知需填写 SMTP 服务器和收件人' });
@@ -1289,6 +1383,7 @@ app.put('/api/notify', requireUser, requireRole('admin'), async (req, res) => {
     await audit(req.user.username, 'notify_update',
       channels.length ? ('通知渠道：' + channels.join(' + ')) : '关闭通知', req.ip);
     scheduleSummary();
+    scheduleAlerts();
     res.json({ ok: true, config: cfg });
   } catch (e) {
     console.error('[notify:save]', e.message);
@@ -1388,6 +1483,43 @@ app.get('/api/orders/status/:orderNo', async (req, res) => {
   } catch (e) {
     console.error('[orders:status]', e.message);
     res.status(500).json({ error: '查询失败' });
+  }
+});
+
+/* 到账感谢海报数据：订单号不可枚举，仅到账订单可读取，不含邮箱等隐私字段 */
+app.get('/api/orders/thanks/:orderNo', async (req, res) => {
+  const ip = req.ip || 'unknown';
+  if (!rateLimit('othanks:' + ip, 60, 60 * 1000)) return res.status(429).json({ error: '请求过于频繁' });
+  const orderNo = String(req.params.orderNo || '');
+  if (!/^[A-Za-z0-9-]{6,40}$/.test(orderNo)) return res.status(400).json({ error: '订单号不正确' });
+  try {
+    const [rows] = await pool.query(
+      `SELECT project, amount, nickname, UNIX_TIMESTAMP(paid_at) * 1000 AS paid_ms
+       FROM orders WHERE order_no = ? AND status = 'paid' LIMIT 1`, [orderNo]
+    );
+    if (!rows.length) return res.status(404).json({ error: '订单不存在或尚未到账' });
+    const o = rows[0];
+    const pageConfig = await readConfig();
+    const origin = req.protocol + '://' + req.get('host');
+    const mod = await import('qrcode');
+    const QRCode = mod.default || mod;
+    const qr = await QRCode.toDataURL(origin + '/?from=poster', {
+      width: 320, margin: 1,
+      color: { dark: '#2b2b2b', light: '#ffffff' }
+    });
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      project: o.project,
+      amount: Number(o.amount),
+      nickname: o.nickname || '匿名',
+      paidMs: Number(o.paid_ms) || Date.now(),
+      title: pageConfig.theme.title,
+      accent: pageConfig.theme.accent,
+      qr
+    });
+  } catch (e) {
+    console.error('[orders:thanks]', e.message);
+    res.status(500).json({ error: '海报数据生成失败' });
   }
 });
 
@@ -1498,6 +1630,7 @@ app.post('/api/orders', async (req, res) => {
     );
 
     notifyNewOrder({ id: result.insertId, orderNo, project, amount, source, note, nickname });
+    maybeAlertLargeOrder({ orderNo, project, amount, nickname });
 
     res.status(201).json({ ok: true, id: result.insertId });
   } catch (e) {
@@ -1581,7 +1714,7 @@ app.get('/api/orders', requireUser, async (req, res) => {
     await expireStale(false);
     const [rows] = await pool.query(
       `SELECT id, order_no, project, amount, status, note, admin_note, proof, source,
-              nickname, contact_email, thanks_sent,
+              nickname, contact_email, thanks_sent, reply, pinned,
               UNIX_TIMESTAMP(created_at) * 1000 AS created_ms,
               UNIX_TIMESTAMP(paid_at) * 1000 AS paid_ms
        FROM orders ORDER BY id DESC LIMIT 1000`
@@ -1600,6 +1733,8 @@ app.get('/api/orders', requireUser, async (req, res) => {
         nickname: r.nickname || '',
         contactEmail: r.contact_email || '',
         thanksSent: !!r.thanks_sent,
+        reply: r.reply || '',
+        pinned: !!r.pinned,
         createdMs: Number(r.created_ms),
         paidMs: r.paid_ms == null ? null : Number(r.paid_ms)
       }))
@@ -1618,11 +1753,17 @@ app.patch('/api/orders/:id', requireUser, requireRole('admin', 'editor'), async 
   const hasStatus = Object.prototype.hasOwnProperty.call(body, 'status');
   const hasNote = Object.prototype.hasOwnProperty.call(body, 'note');
   const hasAdminNote = Object.prototype.hasOwnProperty.call(body, 'adminNote');
-  if (!hasStatus && !hasNote && !hasAdminNote) return res.status(400).json({ error: '没有需要修改的内容' });
+  const hasReply = Object.prototype.hasOwnProperty.call(body, 'reply');
+  const hasPinned = Object.prototype.hasOwnProperty.call(body, 'pinned');
+  if (!hasStatus && !hasNote && !hasAdminNote && !hasReply && !hasPinned) {
+    return res.status(400).json({ error: '没有需要修改的内容' });
+  }
 
   let status = null;
   let note = null;
   let adminNote = null;
+  let reply = null;
+  let pinned = false;
   if (hasStatus) {
     status = String(body.status);
     if (status !== 'paid' && status !== 'pending' && status !== 'refunded') {
@@ -1641,6 +1782,17 @@ app.patch('/api/orders/:id', requireUser, requireRole('admin', 'editor'), async 
     if (/[<>]/.test(adminNote)) return res.status(400).json({ error: '内部备注不能包含尖括号' });
     adminNote = adminNote || null;
   }
+  if (hasReply) {
+    reply = String(body.reply == null ? '' : body.reply).trim();
+    if (reply.length > 200) return res.status(400).json({ error: '作者回复最多 200 字' });
+    if (/[<>]/.test(reply)) return res.status(400).json({ error: '作者回复不能包含尖括号' });
+    reply = reply || null;
+  }
+  if (hasPinned) pinned = !!body.pinned;
+
+  /* 清空留言即从前台移除，同时清理公开回复与置顶状态 */
+  const clearWall = hasNote && !note;
+  if (clearWall) { reply = null; pinned = false; }
 
   const sets = [];
   const params = [];
@@ -1656,6 +1808,14 @@ app.patch('/api/orders/:id', requireUser, requireRole('admin', 'editor'), async 
   if (hasAdminNote) {
     sets.push('admin_note = ?');
     params.push(adminNote);
+  }
+  if (hasReply || clearWall) {
+    sets.push('reply = ?');
+    params.push(reply);
+  }
+  if (hasPinned || clearWall) {
+    sets.push('pinned = ?');
+    params.push(pinned ? 1 : 0);
   }
   params.push(id);
 
@@ -1678,12 +1838,18 @@ app.patch('/api/orders/:id', requireUser, requireRole('admin', 'editor'), async 
       await audit(req.user.username, 'order_admin_note',
         '订单 #' + id + ' 内部备注：' + (adminNote || '（清空）'), req.ip);
     }
+    if (hasReply || hasPinned || clearWall) {
+      await audit(req.user.username, 'order_wall',
+        '订单 #' + id + ' 留言互动：' + (pinned ? '置顶' : '不置顶') + '，回复 ' + (reply || '（清空）'), req.ip);
+    }
     if (hasStatus && status === 'paid') maybeSendThanks(id);
     res.json({
       ok: true,
       status: hasStatus ? status : undefined,
       note: hasNote ? (note || '') : undefined,
-      adminNote: hasAdminNote ? (adminNote || '') : undefined
+      adminNote: hasAdminNote ? (adminNote || '') : undefined,
+      reply: (hasReply || clearWall) ? (reply || '') : undefined,
+      pinned: (hasPinned || clearWall) ? pinned : undefined
     });
   } catch (e) {
     console.error('[orders:patch]', e.message);
@@ -2406,11 +2572,12 @@ app.post('/api/backups/:file/restore', requireUser, requireRole('admin'), async 
         ? o.status : 'pending';
       await conn.query(
         `INSERT INTO orders (id, order_no, project, amount, status, paid_at, note, admin_note, proof,
-                             source, nickname, contact_email, thanks_sent, ip, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                             source, nickname, contact_email, thanks_sent, reply, pinned, ip, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [o.id, o.order_no, o.project, Number(o.amount) || 0, status, sqlTime(o.paid_at),
           o.note || null, o.admin_note || null, o.proof || null, o.source || null,
           o.nickname || null, o.contact_email || null, o.thanks_sent ? 1 : 0,
+          o.reply || null, o.pinned ? 1 : 0,
           o.ip || null, sqlTime(o.created_at) || new Date()]
       );
     }
@@ -2460,6 +2627,7 @@ app.listen(PORT, () => {
   console.log(`[zan] listening on http://localhost:${PORT}`);
   scheduleBackups();
   scheduleSummary();
+  scheduleAlerts();
   expireStale(true);
   setInterval(() => expireStale(true), 30 * 60 * 1000).unref?.();
 });

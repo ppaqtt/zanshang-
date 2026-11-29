@@ -4,7 +4,7 @@ import { pool } from '../src/db.js';
 import {
   DEFAULT_CONFIG, DEFAULT_NOTIFY, DEFAULT_BACKUP, DEFAULT_SUMMARY,
   DEFAULT_EMAIL, DEFAULT_QUICK_PAID, SKIN_KEYS,
-  DEFAULT_NOTIFY_TEMPLATE, DEFAULT_QUIET
+  DEFAULT_NOTIFY_TEMPLATE, DEFAULT_QUIET, DEFAULT_ALERTS
 } from '../src/defaults.js';
 
 /* 幂等升级：已存在的旧库直接执行，不会重复加列或丢数据 */
@@ -88,6 +88,8 @@ async function main() {
       nickname VARCHAR(20) DEFAULT NULL,
       contact_email VARCHAR(120) DEFAULT NULL,
       thanks_sent TINYINT(1) NOT NULL DEFAULT 0,
+      reply VARCHAR(200) DEFAULT NULL,
+      pinned TINYINT(1) NOT NULL DEFAULT 0,
       ip VARCHAR(45) DEFAULT NULL,
       created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
       PRIMARY KEY (id),
@@ -124,6 +126,10 @@ async function main() {
     'ALTER TABLE orders ADD COLUMN contact_email VARCHAR(120) NULL AFTER nickname');
   await addColumn('orders', 'thanks_sent',
     'ALTER TABLE orders ADD COLUMN thanks_sent TINYINT(1) NOT NULL DEFAULT 0 AFTER contact_email');
+  await addColumn('orders', 'reply',
+    'ALTER TABLE orders ADD COLUMN reply VARCHAR(200) NULL AFTER thanks_sent');
+  await addColumn('orders', 'pinned',
+    'ALTER TABLE orders ADD COLUMN pinned TINYINT(1) NOT NULL DEFAULT 0 AFTER reply');
 
   /* 老库的 status 枚举里没有 expired / refunded，需要扩展 */
   const [statusCol] = await pool.query(
@@ -249,7 +255,7 @@ async function main() {
       "INSERT INTO settings (k, v) VALUES ('notify_config', ?)",
       [JSON.stringify({
         ...DEFAULT_NOTIFY, summary: DEFAULT_SUMMARY,
-        email: DEFAULT_EMAIL, quickPaid: DEFAULT_QUICK_PAID
+        email: DEFAULT_EMAIL, quickPaid: DEFAULT_QUICK_PAID, alerts: DEFAULT_ALERTS
       })]
     );
     console.log('  + 已写入默认通知配置');
@@ -274,6 +280,9 @@ async function main() {
         nconf.quiet = JSON.parse(JSON.stringify(DEFAULT_QUIET)); changed = true;
       }
       if (!Number.isFinite(Number(nconf.muteUntil))) { nconf.muteUntil = 0; changed = true; }
+      if (!nconf.alerts || typeof nconf.alerts !== 'object') {
+        nconf.alerts = JSON.parse(JSON.stringify(DEFAULT_ALERTS)); changed = true;
+      }
       if (changed) {
         await pool.query("UPDATE settings SET v = ? WHERE k = 'notify_config'", [JSON.stringify(nconf)]);
         console.log('  + 已补充周期总结 / 邮件 / 一键到账默认配置');

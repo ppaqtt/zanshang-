@@ -590,7 +590,7 @@
             </div>
           </div>
           <p style="font-size:12px;color:#8a8a8a;margin:10px 0 0;line-height:1.6">
-            留言墙只展示已到账且有留言的订单；在订单详情里点「隐藏留言」即可从前台移除。
+            留言墙只展示已到账且有留言的订单；订单详情支持作者回复、置顶或隐藏留言。
             分享文案支持 {project} 和 {amount} 占位符；支持榜按昵称汇总本月已到账金额。
           </p>
         </div>
@@ -680,6 +680,32 @@
                 <button class="btn ghost sm" id="muteOff" type="button">取消静音</button>
               </span>
               <span id="muteState" style="font-size:12px;color:#8d8d8d"></span>
+            </div>
+          </div>
+        </div>
+
+        <div class="summary-block">
+          <h3>异常告警</h3>
+          <p>监控待支付激增、单笔大额和 24 小时过期率；告警不受免打扰与临时静音影响。</p>
+          <div class="summary-row" style="margin-bottom:10px">
+            <label><input type="checkbox" id="alertEnabled"> 启用异常告警</label>
+          </div>
+          <div class="summary-grid" style="grid-template-columns:repeat(2,1fr)">
+            <div class="summary-row">
+              <label>10 分钟待支付达到</label>
+              <span class="summary-ctl"><input id="alertPending" type="number" min="2" max="1000" value="10" style="width:76px"> 笔</span>
+            </div>
+            <div class="summary-row">
+              <label>单笔大额达到</label>
+              <span class="summary-ctl">¥ <input id="alertLarge" type="number" min="1" max="100000" value="500" style="width:90px"></span>
+            </div>
+            <div class="summary-row">
+              <label>24 小时过期率达到</label>
+              <span class="summary-ctl"><input id="alertExpire" type="number" min="10" max="100" value="70" style="width:76px"> %（至少 20 笔）</span>
+            </div>
+            <div class="summary-row">
+              <label>同类告警间隔</label>
+              <span class="summary-ctl"><input id="alertCooldown" type="number" min="5" max="1440" value="60" style="width:76px"> 分钟</span>
             </div>
           </div>
         </div>
@@ -898,6 +924,13 @@
       <textarea id="orderAdminNote" style="min-height:56px" maxlength="500"></textarea>
     </div>
     <div class="field">
+      <label>作者回复（公开显示在留言墙，最多 200 字）</label>
+      <textarea id="orderReply" style="min-height:56px" maxlength="200"></textarea>
+      <label style="display:flex;align-items:center;gap:7px;margin-top:8px;font-size:12px;color:#777">
+        <input type="checkbox" id="orderPinned" style="width:auto;margin:0"> 在留言墙置顶
+      </label>
+    </div>
+    <div class="field">
       <label>到账凭证</label>
       <div class="proof-box" id="proofBox"></div>
       <div class="row" style="margin-top:8px">
@@ -943,7 +976,7 @@
     order_import: '导入对账', order_batch: '批量操作', backup: '备份', backup_config: '备份设置',
     order_admin_note: '内部备注', order_proof: '到账凭证', order_import_undo: '撤销导入',
     backup_restore: '恢复备份', totp_enable: '开启两步验证', totp_disable: '关闭两步验证',
-    notify_mute: '临时静音'
+    notify_mute: '临时静音', order_wall: '留言回复/置顶'
   };
   const SKINS = [
     { key: 'coral', name: '珊瑚暖橘', accent: '#E4573D' },
@@ -1352,6 +1385,12 @@
       $('quietEnabled').checked = !!qt.enabled;
       $('quietStart').value = qt.start || '23:00';
       $('quietEnd').value = qt.end || '08:00';
+      const al = cfg.alerts || {};
+      $('alertEnabled').checked = !!al.enabled;
+      $('alertPending').value = al.pendingThreshold ?? 10;
+      $('alertLarge').value = al.largeAmount ?? 500;
+      $('alertExpire').value = al.expireRate ?? 70;
+      $('alertCooldown').value = al.cooldownMinutes ?? 60;
       renderMuteState(cfg.muteUntil);
       syncNotifyTypeUI();
       const s = cfg.summary || {};
@@ -1429,10 +1468,17 @@
       start: $('quietStart').value || '23:00',
       end: $('quietEnd').value || '08:00'
     };
+    const alerts = {
+      enabled: $('alertEnabled').checked,
+      pendingThreshold: Number($('alertPending').value) || 10,
+      largeAmount: Number($('alertLarge').value) || 500,
+      expireRate: Number($('alertExpire').value) || 70,
+      cooldownMinutes: Number($('alertCooldown').value) || 60
+    };
     try {
       await apiJson('/api/notify', {
         method: 'PUT',
-        body: JSON.stringify({ type, url, email, quickPaid, summary: collectSummary(), templates, quiet })
+        body: JSON.stringify({ type, url, email, quickPaid, summary: collectSummary(), templates, quiet, alerts })
       });
       $('notifyStamp').textContent = '已保存 ' + timeText(Date.now());
       const both = type !== 'none' && type !== 'email' && email.enabled;
@@ -1586,7 +1632,9 @@
           '<button class="btn ghost sm" data-act="del" data-id="' + r.id + '">删除</button>'
         : '<button class="btn ghost sm" data-act="detail" data-id="' + r.id + '">详情</button>';
       const noteHtml =
+        (r.pinned && r.note ? '<span style="color:#D9462B;font-size:11px;margin-right:4px">[置顶]</span>' : '') +
         (r.note ? esc(r.note) : '<span style="color:#c9c9c9">—</span>') +
+        (r.reply ? '<div style="color:#9a7166;font-size:11.5px;margin-top:3px">作者回复：' + esc(r.reply) + '</div>' : '') +
         (r.adminNote ? '<div style="color:#8a8a8a;font-size:11.5px;margin-top:2px">内：' + esc(r.adminNote) + '</div>' : '');
       tr.innerHTML =
         sel +
@@ -1642,12 +1690,16 @@
       '<br>生成 ' + timeText(o.createdMs) + (o.paidMs ? ' · 到账 ' + timeText(o.paidMs) : '');
     $('orderNote').value = o.note || '';
     $('orderAdminNote').value = o.adminNote || '';
+    $('orderReply').value = o.reply || '';
+    $('orderPinned').checked = !!o.pinned;
     dialogOriginalStatus = o.status;
     $('orderStatus').value = (o.status === 'paid' || o.status === 'refunded') ? o.status : 'pending';
     $('orderStatus').disabled = !canEdit();
     $('orderHideNote').hidden = !canEdit() || !o.note;
     $('orderNote').readOnly = !canEdit();
     $('orderAdminNote').readOnly = !canEdit();
+    $('orderReply').readOnly = !canEdit();
+    $('orderPinned').disabled = !canEdit();
     $('orderSave').hidden = !canEdit();
     $('proofPick').hidden = !canEdit();
     $('proofDel').hidden = !canEdit() || !o.proof;
@@ -1662,7 +1714,12 @@
 
   $('orderSave').addEventListener('click', async () => {
     if (!dialogOrderId) return;
-    const payload = { note: $('orderNote').value, adminNote: $('orderAdminNote').value };
+    const payload = {
+      note: $('orderNote').value,
+      adminNote: $('orderAdminNote').value,
+      reply: $('orderReply').value,
+      pinned: $('orderPinned').checked
+    };
     const st = $('orderStatus').value;
     if (st !== dialogOriginalStatus) payload.status = st;
     try {
@@ -1674,6 +1731,8 @@
       if (o) {
         o.note = data.note || '';
         o.adminNote = data.adminNote || '';
+        o.reply = data.reply || '';
+        o.pinned = !!data.pinned;
         if (data.status) {
           o.status = data.status;
           o.paidMs = data.status === 'paid' ? Date.now() : null;
@@ -1696,8 +1755,10 @@
         body: JSON.stringify({ note: '' })
       });
       const o = state.orders.find(x => x.id === dialogOrderId);
-      if (o) o.note = '';
+      if (o) { o.note = ''; o.reply = ''; o.pinned = false; }
       $('orderNote').value = '';
+      $('orderReply').value = '';
+      $('orderPinned').checked = false;
       $('orderHideNote').hidden = true;
       renderOrders();
       toast('留言已隐藏，前台不再展示');

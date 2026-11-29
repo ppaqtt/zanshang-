@@ -71,6 +71,15 @@ export const DEFAULT_NOTIFY_TEMPLATE =
 /* 夜间免打扰；start > end 表示跨午夜（如 23:00 - 08:00） */
 export const DEFAULT_QUIET = { enabled: false, start: '23:00', end: '08:00' };
 
+/* 异常告警：10 分钟待支付激增、单笔大额、24 小时过期率（至少 20 笔才判断） */
+export const DEFAULT_ALERTS = {
+  enabled: false,
+  pendingThreshold: 10,
+  largeAmount: 500,
+  expireRate: 70,
+  cooldownMinutes: 60
+};
+
 /* 邮件通知（SMTP）默认配置 */
 export const DEFAULT_EMAIL = {
   enabled: false,

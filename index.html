@@ -177,6 +177,12 @@
   .wall li{background:#fff;border:1px solid var(--line);border-radius:10px;padding:10px 12px;}
   .wall .w-note{font-size:13px;color:var(--ink);line-height:1.6;word-break:break-word;}
   .wall .w-meta{font-size:11px;color:var(--muted);margin-top:6px;}
+  .wall .w-pin{display:inline-block;margin-bottom:6px;padding:2px 7px;border-radius:999px;background:#fdece8;color:var(--coral-deep);font-size:10px;}
+  .wall .w-reply{margin-top:8px;padding:8px 10px;border-radius:8px;background:#faf7f5;color:#777;font-size:12px;line-height:1.6;word-break:break-word;}
+  .poster{margin-top:12px;}
+  .poster canvas{display:block;width:100%;height:auto;border:1px solid var(--line);border-radius:12px;background:#fffaf6;}
+  .poster-status{margin:0 0 8px;font-size:12px;color:var(--muted);text-align:center;}
+  .poster-save{width:100%;height:40px;margin-top:10px;border:0;border-radius:10px;background:var(--coral);color:#fff;font-size:13.5px;cursor:pointer;font-family:inherit;}
   .rank-list li{display:flex;align-items:center;gap:10px;}
   .rank-list .r-no{width:20px;text-align:center;font-size:12px;color:var(--muted);}
   .rank-list .r-name{flex:1;min-width:0;font-size:13px;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
@@ -341,6 +347,8 @@
   body.skin-night .msg-wrap input{background:#2a2a38;border-color:#3a3a4c;color:#e8e8f0;}
   body.skin-night .pay-status{background:#22352a;border-color:#2e4a3a;color:#7ed6a0;}
   body.skin-night .goal,body.skin-night .wall li{background:#2a2a38;border-color:#3a3a4c;}
+  body.skin-night .wall .w-reply{background:#23232f;color:#aaaac0;}
+  body.skin-night .wall .w-pin{background:#3a2a34;color:#e8a08f;}
   body.skin-night .goal-bar{background:#23232f;}
   body.skin-night .custom input{background:#2a2a38;border-color:#3a3a4c;color:#e8e8f0;}
   body.skin-night .share-copy{background:#3a2a34;}
@@ -408,6 +416,11 @@
       <div class="pay-status" id="payStatus" hidden></div>
       <div class="share" id="shareBox" hidden>
         <button class="share-copy" id="shareCopy" type="button">复制感谢文案</button>
+      </div>
+      <div class="poster" id="posterBox" hidden>
+        <p class="poster-status" id="posterStatus">正在生成感谢海报…</p>
+        <canvas id="posterCanvas" width="750" height="1080" hidden></canvas>
+        <button class="poster-save" id="posterSave" type="button" hidden>保存 / 分享感谢海报</button>
       </div>
       <p class="modal-tip">付款时把订单号填入「添加备注」，方便核对</p>
       <p class="modal-note">订单号仅用于对账，不代表支付成功</p>
@@ -673,6 +686,12 @@
       ul.innerHTML = '';
       d.items.forEach(it => {
         const li = document.createElement('li');
+        if (it.pinned) {
+          const pin = document.createElement('span');
+          pin.className = 'w-pin';
+          pin.textContent = '置顶';
+          li.appendChild(pin);
+        }
         const p = document.createElement('div');
         p.className = 'w-note';
         p.textContent = it.note;
@@ -680,6 +699,12 @@
         m.className = 'w-meta';
         m.textContent = (it.nickname || '匿名') + ' · ' + (it.project || '') + ' · ' + fmtDay(it.time);
         li.appendChild(p);
+        if (it.reply) {
+          const reply = document.createElement('div');
+          reply.className = 'w-reply';
+          reply.textContent = '作者回复：' + it.reply;
+          li.appendChild(reply);
+        }
         li.appendChild(m);
         ul.appendChild(li);
       });
@@ -764,6 +789,122 @@
     });
   });
 
+  /* 到账感谢海报：Canvas 生成 PNG，支持系统分享或下载保存 */
+  let posterOrder = '';
+
+  function loadPosterImage(src) {
+    return new Promise((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => resolve(img);
+      img.onerror = reject;
+      img.src = src;
+    });
+  }
+
+  function posterDate(ms) {
+    const d = new Date(ms);
+    if (isNaN(d.getTime())) return '';
+    return d.getFullYear() + ' 年 ' + (d.getMonth() + 1) + ' 月 ' + d.getDate() + ' 日';
+  }
+
+  async function renderThanksPoster(orderNo) {
+    const box = document.getElementById('posterBox');
+    const status = document.getElementById('posterStatus');
+    const canvas = document.getElementById('posterCanvas');
+    const save = document.getElementById('posterSave');
+    posterOrder = orderNo;
+    box.hidden = false;
+    status.hidden = false;
+    status.textContent = '正在生成感谢海报…';
+    canvas.hidden = true;
+    save.hidden = true;
+    try {
+      const res = await fetch('/api/orders/thanks/' + encodeURIComponent(orderNo), { cache: 'no-store' });
+      if (!res.ok) throw new Error('poster');
+      const data = await res.json();
+      const qrImage = await loadPosterImage(data.qr);
+      if (posterOrder !== orderNo) return;
+
+      const ctx = canvas.getContext('2d');
+      const accent = /^#[0-9a-f]{6}$/i.test(data.accent || '') ? data.accent : '#E4573D';
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.fillStyle = '#fffaf6';
+      ctx.fillRect(0, 0, 750, 1080);
+      ctx.fillStyle = accent;
+      ctx.fillRect(0, 0, 750, 18);
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+
+      ctx.font = '600 30px -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif';
+      ctx.fillStyle = accent;
+      ctx.fillText(data.title || '感谢相伴', 375, 92);
+      ctx.font = '700 54px -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif';
+      ctx.fillStyle = '#2b2b2b';
+      ctx.fillText('谢谢你的赞赏', 375, 180);
+      ctx.font = '28px -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif';
+      ctx.fillStyle = '#777';
+      ctx.fillText((data.nickname || '匿名') + '，感谢你的支持', 375, 248);
+
+      ctx.font = '700 76px -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif';
+      ctx.fillStyle = accent;
+      ctx.fillText('¥' + Number(data.amount || 0).toFixed(2), 375, 370);
+      ctx.font = '30px -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif';
+      ctx.fillStyle = '#444';
+      ctx.fillText('支持《' + data.project + '》', 375, 442);
+      ctx.font = '23px -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif';
+      ctx.fillStyle = '#999';
+      ctx.fillText(posterDate(data.paidMs), 375, 496);
+
+      ctx.fillStyle = '#fff';
+      ctx.fillRect(185, 555, 380, 380);
+      ctx.strokeStyle = '#f0e7e1';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(185, 555, 380, 380);
+      ctx.drawImage(qrImage, 215, 585, 320, 320);
+      ctx.font = '25px -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif';
+      ctx.fillStyle = '#777';
+      ctx.fillText('扫码继续支持 · 让创作走得更远', 375, 988);
+
+      status.hidden = true;
+      canvas.hidden = false;
+      save.hidden = false;
+    } catch (e) {
+      if (posterOrder === orderNo) status.textContent = '海报暂时生成失败，可复制感谢文案分享';
+    }
+  }
+
+  document.getElementById('posterSave').addEventListener('click', function () {
+    const btn = this;
+    const canvas = document.getElementById('posterCanvas');
+    if (!posterOrder || canvas.hidden) return;
+    btn.disabled = true;
+    canvas.toBlob(async blob => {
+      if (!blob) { btn.disabled = false; return; }
+      const file = new File([blob], '感谢海报-' + posterOrder + '.png', { type: 'image/png' });
+      try {
+        if (navigator.share && navigator.canShare && navigator.canShare({ files: [file] })) {
+          await navigator.share({ title: '感谢你的赞赏', text: lastShareText || '感谢你的支持', files: [file] });
+          btn.textContent = '已完成分享';
+          setTimeout(() => { btn.textContent = '保存 / 分享感谢海报'; }, 1600);
+          return;
+        }
+      } catch (e) {
+        if (e && e.name === 'AbortError') return;
+      }
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = file.name;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 3000);
+      btn.textContent = '海报已保存';
+      setTimeout(() => { btn.textContent = '保存 / 分享感谢海报'; }, 1600);
+    }, 'image/png');
+    setTimeout(() => { btn.disabled = false; }, 800);
+  });
+
   let pollTimer = null;
   let pollOrder = null;
 
@@ -778,6 +919,7 @@
     el.textContent = '已确认到账，非常感谢！';
     el.hidden = false;
     if (lastShareText) document.getElementById('shareBox').hidden = false;
+    if (pollOrder) renderThanksPoster(pollOrder);
   }
 
   function startPoll(orderNo) {
@@ -807,6 +949,10 @@
 
     lastShareText = buildShareText(p.name, amount);
     document.getElementById('shareBox').hidden = true;
+    document.getElementById('posterBox').hidden = true;
+    document.getElementById('posterCanvas').hidden = true;
+    document.getElementById('posterSave').hidden = true;
+    posterOrder = '';
 
     const orderNo = genOrderNo(p);
     orderNoEl.textContent = orderNo;
@@ -836,6 +982,7 @@
   function closeModal() {
     modal.classList.remove('open');
     selectedAmount = null;
+    posterOrder = '';
     stopPoll();
     renderGrid();
   }
